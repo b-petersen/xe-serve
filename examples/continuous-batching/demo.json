@@ -1,0 +1,167 @@
+{
+  "replay": [
+    {
+      "usage": {
+        "prompt_tokens": 3584,
+        "completion_tokens": 2,
+        "total_tokens": 3586,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "ttft": 2.3308296669856645,
+      "reused": 0.0,
+      "correct": true
+    },
+    {
+      "usage": {
+        "prompt_tokens": 3614,
+        "completion_tokens": 6,
+        "total_tokens": 3620,
+        "prompt_tokens_details": {
+          "cached_tokens": 3585
+        }
+      },
+      "ttft": 0.1381786790152546,
+      "reused": 3585.0,
+      "correct": true
+    },
+    {
+      "usage": {
+        "prompt_tokens": 3614,
+        "completion_tokens": 6,
+        "total_tokens": 3620,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "ttft": 2.355957024003146,
+      "reused": 0.0,
+      "correct": true
+    }
+  ],
+  "waves": [
+    {
+      "width": 2,
+      "overlap": 2.6390344240062404,
+      "clients": [
+        {
+          "name": "violet",
+          "ok": true,
+          "ttft": 0.11947870400035754,
+          "usage": {
+            "prompt_tokens": 54,
+            "completion_tokens": 256,
+            "total_tokens": 310,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          }
+        },
+        {
+          "name": "jade",
+          "ok": true,
+          "ttft": 0.11909120398922823,
+          "usage": {
+            "prompt_tokens": 54,
+            "completion_tokens": 256,
+            "total_tokens": 310,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "width": 4,
+      "overlap": 4.61002030398231,
+      "clients": [
+        {
+          "name": "violet",
+          "ok": true,
+          "ttft": 0.22273604801739566,
+          "usage": {
+            "prompt_tokens": 54,
+            "completion_tokens": 256,
+            "total_tokens": 310,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          }
+        },
+        {
+          "name": "jade",
+          "ok": true,
+          "ttft": 0.13022647699108347,
+          "usage": {
+            "prompt_tokens": 54,
+            "completion_tokens": 256,
+            "total_tokens": 310,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          }
+        },
+        {
+          "name": "cobalt",
+          "ok": true,
+          "ttft": 0.13064095200388692,
+          "usage": {
+            "prompt_tokens": 55,
+            "completion_tokens": 256,
+            "total_tokens": 311,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          }
+        },
+        {
+          "name": "ruby",
+          "ok": true,
+          "ttft": 0.13177894800901413,
+          "usage": {
+            "prompt_tokens": 54,
+            "completion_tokens": 256,
+            "total_tokens": 310,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "width": 2,
+      "overlap": 2.503212449984858,
+      "clients": [
+        {
+          "name": "violet",
+          "ok": true,
+          "ttft": 0.08664186199894175,
+          "usage": {
+            "prompt_tokens": 54,
+            "completion_tokens": 256,
+            "total_tokens": 310,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          }
+        },
+        {
+          "name": "jade",
+          "ok": true,
+          "ttft": 0.17981606401735917,
+          "usage": {
+            "prompt_tokens": 54,
+            "completion_tokens": 256,
+            "total_tokens": 310,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

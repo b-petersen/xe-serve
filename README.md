@@ -1,3 +1,22 @@
+## Experimental fork · continuous batching for NemoChonk
+
+[Run the CPU checks and GPU demos](examples/continuous-batching/README.md) · [Measurements and limitations](examples/continuous-batching/RESULTS.md)
+
+Independent AI-assisted prototype based on v0.17.0. Not an upstream release. Use only on a trusted, isolated machine. Do not bypass the scheduler.
+
+```mermaid
+flowchart LR
+  A[Chat requests] --> B[Scheduler: four 64K blocks]
+  B --> C{Active streams}
+  C -->|1 or 2| D[Depth-one MTP]
+  C -->|3 or 4| E[Ordinary batched decode]
+  D --> F[Commit verified tokens]
+  E --> F
+  F --> G[Exact session continuation]
+```
+
+### Upstream README
+
 <p align="center">
   <img src="docs/assets/xe-serve-banner.png" alt="xe-serve — Standalone C++20 Level-Zero Inference Engine for Intel Arc" width="100%" />
 </p>
