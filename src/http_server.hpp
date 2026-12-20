@@ -52,6 +52,7 @@ struct GenerateRequest {
     int thinking_close_id = -1;
     // Tool requests on <think> families: the <tool_call> token, which also ends a reasoning block; -1 = none.
     int thinking_tool_call_id = -1;
+    std::string b8_session; // optional opaque loopback cache partition
 };
 
 enum class PrefixCacheResult { Disabled, Live, Snapshot, Miss };

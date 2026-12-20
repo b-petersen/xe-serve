@@ -3832,6 +3832,12 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                 dt(m.content);
                 sp("[/INST]");
             } else if (m.role == "assistant") {
+                // B8 only: replay the same no-thinking scaffold used at generation.
+                const char* flex = std::getenv("XE_NEMO_B8");
+                if (flex && std::string_view(flex)=="1" && m.reasoning.empty() &&
+                    (!thinking || opt.effort==ThinkEffort::Off) && token_to_id("[THINK]")>=0 && token_to_id("[/THINK]")>=0) {
+                    sp("[THINK]");sp("[/THINK]");
+                }
                 if (!m.reasoning.empty()) {
                     sp("[THINK]");
                     dt(m.reasoning);

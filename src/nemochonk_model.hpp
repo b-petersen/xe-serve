@@ -42,6 +42,9 @@ struct NemoChonkOptions {
     int tp_size = 1;
     int tp_rank = 0;
     Dsv41EpPeer* ep_peer = nullptr;
+    bool b8_pages = false;
+    bool pair_mode = false;                    // set internally by the TP2 pipeline
+    int pair_width = 2;
 };
 
 struct NemoChonkStageState {
@@ -189,6 +192,7 @@ public:
     std::string tier_stats() const;
 
 private:
+    friend class NemoChonkPipeline;
     struct Impl;
     std::unique_ptr<Impl> impl_;
     L0Runtime* rt_ = nullptr;
@@ -207,7 +211,43 @@ struct NemoChonkPipelineOptions {
     uint64_t host_budget_bytes = 0;
     bool host_tier_disabled = false;
     NemoChonkOptions model;
+    bool pair_mode = false;                    // exclusive packed greedy TP2, host relay
+    bool pair_diagnostic_logits = false;       // allow read_last_logits_row after b2_step (1 + drafted rows per segment)
+    int pair_width = 2;                        // 4 requires pair_mode; MTP depth at most one
 };
+
+namespace detail {
+void validate_nc_pair_options(const NemoChonkPipelineOptions& opt);
+struct NcPairPositions {
+    int expected[4] = {};
+    NcPairPositions advance(const std::vector<int32_t>& tokens, const std::vector<int>& slots,
+                            const std::vector<int>& positions, int vocab, int limit, int width = 2) const;
+};
+struct NcB2Teacher { int token, draft = -1; };
+struct NcB2Segment {
+    int slot, pos, input, depth;
+    int row = 0, ring = 0, drafts = 0;
+    int size() const { return input + drafts; }
+    int draft_hidden_row(int start, int count, int synced) const;
+    int committed_ring(int accepted) const;
+    void commit(std::vector<int>& history, const std::vector<int>& packed, int accepted) const;
+    int resolve(const std::vector<int>& packed, const std::vector<int>& predictions,
+                int offset, std::vector<int>& output, NcB2Teacher* teacher = nullptr) const;
+};
+inline size_t nc_verify_end(const std::vector<NcB2Segment>& s, size_t i) {
+    int rows=0; size_t j=i;
+    while(j<s.size() && rows+s[j].size()<=4) rows+=s[j++].size();
+    if(j==i) throw std::logic_error("invalid verify segment");
+    return j;
+}
+void nc_pair_merge(const std::vector<int> (&ids)[2], const std::vector<float> (&scores)[2],
+                   int vocab, std::vector<int>& predictions);
+void nc_b3_pack(std::vector<NcB2Segment>& rows, std::vector<int>& packed, const std::vector<int>& drafts);
+bool nc_b3_pair(const char* flag, const std::vector<NcB2Segment>& rows);
+std::vector<NcB2Segment> nc_b2_plan(const NcPairPositions&, const std::vector<int>& slots,
+        const std::vector<int>& positions, const std::vector<std::vector<int>>& inputs,
+        const std::vector<int>& depths, int vocab, int limit, bool mtp, int width = 2);
+} // namespace detail
 
 class NemoChonkEpWorkers;
 class NemoChonkPpWorkers;
@@ -239,6 +279,32 @@ public:
     int forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits = nullptr,
                 bool all_logits = false, bool skip_logits = false);
     void forward_argmax_rows(const std::vector<int32_t>& tokens, int pos, std::vector<int>& out_toks);
+    // Single caller, eager resident TP2 host relay, pair_mode=true. Up to pair_width distinct
+    // slots [0,pair_width), each at its next position or zero to recycle. Supply 1..512 tokens
+    // at depth zero, or one token at depth 1 (width 2: 1..3) with rollback=true, mtp_disable=false.
+    // Draft depth is capped by context and zero at position zero. Results in input
+    // order: accepted greedy drafts then one correction/bonus (only the final prediction
+    // for prefill). Next position = position + input length + accepted; feed back the
+    // last prediction to continue decoding. Execution failures poison the pipeline.
+    // B8 (b8_pages): scheduler-managed use only; standalone calls are unsafe.
+    // Reserve disjoint KV ranges across dispatches for every live request, including
+    // draft writes. Beyond 65536 tokens an even slot aliases the next slot's KV;
+    // reserve both even when only one appears in a dispatch. Before reassigning KV,
+    // evict overlapping idle entries and invalidate displaced continuations. Restart
+    // evicted sequences at position zero; a matching position does not prove ownership.
+    void b2_step(const std::vector<int>& slots, const std::vector<int>& positions,
+                 const std::vector<std::vector<int>>& inputs, const std::vector<int>& depths,
+                 std::vector<std::vector<int>>& outputs, std::vector<int>& drafted, std::vector<int>& accepted);
+    // Diagnostic only: at depth one supply the next teacher ID per segment.
+    // Returns the proposed draft in-place; accepted counts only committed drafts.
+    void b2_step_forced(const std::vector<int>& slots, const std::vector<int>& positions,
+                 const std::vector<std::vector<int>>& inputs, const std::vector<int>& depths,
+                 std::vector<std::vector<int>>& outputs, std::vector<int>& drafted, std::vector<int>& accepted,
+                 std::vector<detail::NcB2Teacher>* teacher);
+    // One token per distinct slot [0,pair_width), in packed order. Position zero starts
+    // or recycles a request; subsequent positions must be contiguous. Single caller.
+    void decode_pair(const std::vector<int32_t>& tokens, const std::vector<int>& slots,
+                     const std::vector<int>& positions, std::vector<int>& next);
     void forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
                       std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, std::vector<float>& out_row);
@@ -264,6 +330,7 @@ public:
     bool tp2() const { return tp_mode_; }
 
 private:
+    int propose_bound(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts);
     void ep_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job);
     void ensure_decode_pinned(size_t elems, size_t n_bufs = 2);
     void release_pinned();
@@ -281,6 +348,13 @@ private:
     bool peer_p2p_ = false;
     bool ep_mode_ = false;
     bool tp_mode_ = false;
+    uint64_t b3_draft_pair_calls_ = 0, b3_draft_pair_rows_ = 0;
+    detail::NcPairPositions pair_positions_;
+    std::vector<int> pair_history_[4];
+    int pair_ring_[4] = {};
+    bool pair_failed_ = false;
+    int pair_logit_rows_ = 0;
+    std::vector<std::vector<float>> saved_verify_rows_;
     Dsv41EpPeer ep_peer_;
     std::unique_ptr<NemoChonkEpWorkers> ep_workers_;
     std::unique_ptr<NemoChonkPpWorkers> pp_workers_;

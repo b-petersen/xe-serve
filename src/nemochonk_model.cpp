@@ -1134,7 +1134,41 @@ struct ExpertTierPool {
 // NemoChonkModel::Impl
 // ============================================================================================================
 
+namespace {
+constexpr int kPackedChunk = 512;
+bool valid_packed_width(int width) {
+    return width == 2 || width == 4;
+}
+} // namespace
+
 struct NemoChonkModel::Impl {
+    using PairRows = std::vector<detail::NcB2Segment>;
+
+    // Bind only mutable state; MTP weights and in-order scratch stay shared.
+    struct PairMtpBinding {
+        MtpRuntime& active;
+        MtpRuntime* other;
+        void exchange() noexcept {
+            if (!other) return;
+            std::swap(active.dsa.kv_cache, other->dsa.kv_cache);
+            std::swap(active.dsa.idx_k_fp8, other->dsa.idx_k_fp8);
+            std::swap(active.dsa.idx_k_sc, other->dsa.idx_k_sc);
+            std::swap(active.recent_h_dev, other->recent_h_dev);
+            std::swap(active.mtp_h_cur_dev, other->mtp_h_cur_dev);
+            std::swap(active.recent_h_start, other->recent_h_start);
+            std::swap(active.recent_h_count, other->recent_h_count);
+            std::swap(active.synced_pos, other->synced_pos);
+            std::swap(active.synced_pos_bak, other->synced_pos_bak);
+        }
+        PairMtpBinding(Impl& d, int slot) : active(d.mtp), other(slot ? &d.extra_mtp.at(slot - 1) : nullptr) { exchange(); }
+        ~PairMtpBinding() { exchange(); }
+        PairMtpBinding(const PairMtpBinding&) = delete;
+    };
+
+    static void* bf16_row(void* base, int row, int stride) {
+        return static_cast<uint16_t*>(base) + (size_t)row * stride;
+    }
+
     L0Runtime* rt = nullptr;
     NemoChonkConfig cfg;
     NemoChonkOptions opt;
@@ -1262,7 +1296,8 @@ struct NemoChonkModel::Impl {
     DevLinear lm_head_mtp_i4;           // [vocab, dim] Q4_0 group-32 MTP-only shadow head (226 MiB/GPU on Nano, ndiff=0!)
 
     std::vector<BlockRuntime> blocks;
-    MtpRuntime mtp;
+    MtpRuntime mtp; // owns weights and slot zero's mutable state
+    std::vector<MtpRuntime> extra_mtp; // one independent cache and cursor set per additional slot
     ExpertTierPool tier;
 
     // Scratch buffers (resized dynamically for prefill chunks, sized for kMaxVerify initially)
@@ -1293,7 +1328,7 @@ struct NemoChonkModel::Impl {
     void* s_idx_q_fp8 = nullptr;        // [M, H_idx*128] U8
     void* s_idx_w_sc = nullptr;         // [M, H_idx] F32
     void* s_idx_scores = nullptr;       // [M, max_seq] F32
-    void* s_idx_topk = nullptr;         // [M, dsa_topk] I32
+    void* idx_topk_base = nullptr;      // [M, dsa_topk] I32
     void* s_idx_hist = nullptr;         // [16, 2048] U32 (multi-WG parallel radix top-k histogram, kept zeroed)
     void* s_idx_meta = nullptr;         // [16, 8] U32
     void* s_idx_wg_cnt = nullptr;       // [16, 32, 2] I32
@@ -1576,7 +1611,7 @@ struct NemoChonkModel::Impl {
         const size_t idx_score_m = (size_t)idx_score_rows_cap;
         const size_t max_splits = (topk_dsa + kSplitKChunk - 1) / kSplitKChunk;
         s_idx_scores = alloc_scratch(idx_score_m * (size_t)opt.max_seq_len * 4);
-        s_idx_topk = alloc_scratch(M * topk_dsa * 4);
+        idx_topk_base = alloc_scratch(M * topk_dsa * 4);
         s_idx_hist = alloc_scratch(16ULL * 2048ULL * 4ULL);
         s_idx_meta = alloc_scratch(16ULL * 8ULL * 4ULL);
         s_idx_wg_cnt = alloc_scratch(16ULL * 32ULL * 2ULL * 4ULL);
@@ -2051,9 +2086,15 @@ struct NemoChonkModel::Impl {
     // (8 SGs/WG = 8 rows/WG; or 1 row/WG 4-SG K-split for narrow BF16 routers) reading weights ONCE across M=1..4
     // with fixed ascending K order -> bit-exact M-invariance (ndiff=0)!
     // For M > 4 (prefill): uses 256-GRF XMX Tensor Core blocked GEMM!
+    bool wide_verify = false;
     void run_linear(const DevLinear& W, void* A, void* C, int M, int a_stride,
                     int c_stride, int c_col_off = 0, bool out_f32 = false,
                     int ts_layer = -2, const char* ts_name = nullptr) {
+        if (wide_verify && M>4 && M<=8 && env_flag_on("XE_B43_LINEAR")) {
+            for(int r=0;r<M;r+=4) run_linear(W,static_cast<uint16_t*>(A)+size_t(r)*a_stride,
+                static_cast<unsigned char*>(C)+size_t(r)*c_stride*(out_f32?4:2),std::min(4,M-r),a_stride,c_stride,c_col_off,out_f32,ts_layer,ts_name);
+            return;
+        }
         auto dispatch = [&]() {
             if (W.is_i4_g32) {
                 if (M != 1 || !out_f32 || c_col_off != 0 || k_q4_0_gemv == nullptr) {
@@ -2262,7 +2303,8 @@ struct NemoChonkModel::Impl {
     }
 
     void run_dsa(DsaWeights& dsa, void* x_norm, void* out_buf, int M, int start_pos, bool fp8_kv, int topk,
-                 int ts_layer = -2, bool defer_ar = false) {
+                 int ts_layer = -2, bool defer_ar = false, int topk_row = 0) {
+        void* s_idx_topk = static_cast<int32_t*>(idx_topk_base) + (size_t)topk_row * topk;
         const int D = cfg.dim;
         const int H = local_dsa_heads();
         const int H256 = H * cfg.head_dim;
@@ -2296,12 +2338,13 @@ struct NemoChonkModel::Impl {
 
         // 4. Only run indexer Q + scoring + radix top-k on rows where (start_pos + m + 1) > topk!
         //    Rows with pos < topk are 100% dense causal -> run fast 4-token KV-reusing m4 FlashAttention!
-        const bool is_sparse = dsa.has_indexer && (seq_len > topk);
+        // Sharing layers consume the last full indexer's selection for this row.
+        const bool is_sparse = (dsa.has_indexer || opt.pair_mode) && (seq_len > topk);
         const int dense_m = (is_sparse && M > kSplitKMaxM && fp8_kv && (H % 8 == 0) && start_pos < topk)
                                 ? std::min(M, topk - start_pos)
                                 : 0;
         const int sparse_m = M - dense_m;
-        if (is_sparse && sparse_m > 0) {
+        if (is_sparse && dsa.has_indexer && sparse_m > 0) {
             void* x_sp = static_cast<uint8_t*>(x_norm) + (size_t)dense_m * (size_t)D * 2;
             void* kw_sp = static_cast<uint8_t*>(s_idx_kw) + (size_t)dense_m * (size_t)kw_stride * 2;
             rt->launch(k_layernorm, (uint32_t)sparse_m, 1, 1, 256, 1, 1,
@@ -2494,7 +2537,7 @@ struct NemoChonkModel::Impl {
         const int ep_sz = eff_ep_size();
         const int ep_rk = eff_ep_rank();
 
-        const bool use_grouped = (M > 4) && (s_moe_u_sorted != nullptr);
+        const bool use_grouped = (M > 4) && !(wide_verify && env_flag_on("XE_B43_MOE")) && (s_moe_u_sorted != nullptr);
         const int total_mk_est = M * TK;
         const bool hoist_router = pre_routed || (!moe.resident && !use_grouped && tier.use_bcs &&
                                                  moe_ids_pinned != nullptr && total_mk_est <= moe_pinned_cap);
@@ -3378,10 +3421,22 @@ struct NemoChonkModel::Impl {
     // Produces post-mtp_norm hidden states in s_mtp_x [M, D] BF16.
     // When kv_only=true (prefill sync & mtp_catchup), only populates MTP DSA KV + indexer K cache
     // using zero-VRAM wkv_only (N=512, 9x-17x less GEMM than full wqkv) and skips attention + MoE!
-    void run_mtp_forward(const std::vector<int32_t>& tokens, void* h_in_dev, int start_pos, bool kv_only = false) {
+    void run_mtp_forward(const std::vector<int32_t>& tokens, void* h_in_dev, int start_pos,
+                         bool kv_only = false, const PairRows* draft_pair = nullptr) {
         const int M = (int)tokens.size();
         const int D = cfg.dim;
         ensure_scratch(M);
+        if (draft_pair) {
+            // Gather after scratch growth. s_streams is idle during MTP; each
+            // mtp_h_cur_dev is only ONE row and recent_h must survive catch-up.
+            h_in_dev = s_streams;
+            for (int i = 0; i < M; ++i) {
+                const auto& seg = (*draft_pair)[i];
+                PairMtpBinding bind(*this, seg.slot);
+                const int idx = seg.draft_hidden_row(mtp.recent_h_start, mtp.recent_h_count, mtp.synced_pos);
+                rt->d2d(bf16_row(h_in_dev, i, D), bf16_row(mtp.recent_h_dev, idx, D), (size_t)D * 2);
+            }
+        }
         embed_tokens_to_dev(tokens, s_emb);
 
         // 1. [RMSNorm(e, norm_e), RMSNorm(h, norm_h)] -> s_mtp_cat [M, 2*D]
@@ -3442,7 +3497,19 @@ struct NemoChonkModel::Impl {
         }
 
         // 5. DSA Sparse MQA (BF16 KV cache!) -> s_mixer_out
-        run_dsa(mtp.dsa, s_x, s_mixer_out, M, start_pos, cfg.mtp_dsa_fp8_kv_cache, cfg.mtp_dsa_topk);
+        if (draft_pair) {
+            // Independent causal prefixes, not a sequence. As in B2 target
+            // DSA, keep distinct top-k rows and reduce all outputs once.
+            for (int i = 0; i < M; ++i) {
+                const auto& seg = (*draft_pair)[i];
+                PairMtpBinding bind(*this, seg.slot);
+                run_dsa(mtp.dsa, bf16_row(s_x, i, D), bf16_row(s_mixer_out, i, D), 1,
+                        seg.pos - 1, cfg.mtp_dsa_fp8_kv_cache, cfg.mtp_dsa_topk, -2, true, i);
+            }
+            tp2_allreduce_bf16(M, D, s_mixer_out);
+        } else {
+            run_dsa(mtp.dsa, s_x, s_mixer_out, M, start_pos, cfg.mtp_dsa_fp8_kv_cache, cfg.mtp_dsa_topk);
+        }
 
         // 6. residual += attn_out; normed_ffn = RMSNorm(residual, ffn_norm) -> s_x
         rt->launch(k_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
@@ -3551,11 +3618,20 @@ struct NemoChonkModel::Impl {
     }
 
     void run_lm_head_and_argmax_rows(void* h_dev, int M_rows, std::vector<int>& out_toks,
-                                     std::vector<float>* out_vals) {
-        const int V_loc = lm_head.N;
+                                     std::vector<float>* out_vals, bool use_mtp_head = false) {
+        const DevLinear& head = (use_mtp_head && lm_head_mtp_i4.w_dev) ? lm_head_mtp_i4 : lm_head;
+        const int V_loc = head.N;
         const int v_off = vocab_off();
         const int D = cfg.dim;
-        run_linear(lm_head, h_dev, s_logits, M_rows, D, V_loc, 0, true, -1, "lm_head");
+        if (head.is_i4_g32) {
+            // Q4 shadow GEMV only supports M=1. Preserve B2 draft precision,
+            // writing disjoint F32 rows before the shared batched argmax.
+            for (int i = 0; i < M_rows; ++i)
+                run_linear(head, bf16_row(h_dev, i, D), static_cast<float*>(s_logits) + (size_t)i * V_loc,
+                           1, D, V_loc, 0, true, -1, "mtp_lm_head");
+        } else {
+            run_linear(head, h_dev, s_logits, M_rows, D, V_loc, 0, true, -1, use_mtp_head ? "mtp_lm_head" : "lm_head");
+        }
         const int num_wg = 256;
         rt->launch(k_argmax_s1, (uint32_t)num_wg, (uint32_t)M_rows, 1, 256, 1, 1,
                    s_logits, s_argmax_v, s_argmax_i, V_loc, num_wg);
@@ -3854,19 +3930,23 @@ struct NemoChonkModel::Impl {
                       OutputMode out_mode = OutputMode::Normal,
                       std::vector<int>* out_argmax_toks = nullptr,
                       std::vector<float>* out_argmax_vals = nullptr,
-                      std::vector<NemoChonkTopKRow>* out_topk = nullptr) {
+                      std::vector<NemoChonkTopKRow>* out_topk = nullptr, const PairRows* pair = nullptr) {
+        struct ResetWidth { bool& w; ~ResetWidth(){w=false;} } reset_width{wide_verify};
+        wide_verify = pair && tokens.size()>4 && tokens.size()<=8 && std::all_of(pair->begin(),pair->end(),[](auto& s){return s.input==1;});
+        if (opt.pair_mode != (pair != nullptr))
+            throw std::logic_error("NemoChonk: pair and sequential state cannot be mixed");
         const int M = (int)tokens.size();
         if (M <= 0) throw std::runtime_error("NemoChonk: empty token batch");
-        if (start_pos < 0 || start_pos + M > opt.max_seq_len) {
+        if (!pair && (start_pos < 0 || start_pos + M > opt.max_seq_len)) {
             throw std::runtime_error("NemoChonk: sequence length " + std::to_string(start_pos + M) +
                                      " exceeds max_seq_len " + std::to_string(opt.max_seq_len));
         }
 
-        // Commit any previous full-accept verify slot in O(1) before running next step!
-        commit_pending_verify_if_needed();
+        // Packed verification uses per-segment ring cursors, never the sequential snapshot.
+        if (!pair) commit_pending_verify_if_needed();
 
         // Snapshot GDP/conv state before multi-token verify pass via zero-copy 5-slot ring!
-        const bool do_verify_snap = opt.rollback && M > 1 && M <= GdpWeights::kVerifySnapCap && start_pos > 0;
+        const bool do_verify_snap = !pair && opt.rollback && M > 1 && M <= GdpWeights::kVerifySnapCap && start_pos > 0;
         if (do_verify_snap) {
             snapshot_verify_state();
             verify_len = M;
@@ -3886,7 +3966,7 @@ struct NemoChonkModel::Impl {
         // Recorded L0 Command-List Replay for 100%-resident decode/verify (M = 1..4):
         // Collapses ~600 eager Level-Zero launches/step into ONE zeCommandQueueExecuteCommandLists call (-2.0..2.5 ms/step)!
         const bool is_prefill_chunk = mtp.loaded && (M > 1) && (start_pos == 0 || mtp.synced_pos == start_pos - 1);
-        const bool can_replay = !env_flag_on("XE_NC_GRAPH_REPLAY") ? false : true && !do_ts &&
+        const bool can_replay = !pair && env_flag_on("XE_NC_GRAPH_REPLAY") && !do_ts &&
                                 bb == 0 && be == cfg.num_blocks() &&
                                 M >= 1 && M <= kMaxVerify && start_pos > 0 &&
                                 !tier.active && logits == nullptr && !skip_logits && !is_prefill_chunk &&
@@ -4002,6 +4082,11 @@ struct NemoChonkModel::Impl {
                                s_streams, b.attn_read_logit, b.attn_norm_w, s_x, D, cfg.norm_eps);
                 }
             }
+            if (pair && tp_rank()==0 && pair->front().slot==0 && pair->front().pos==1024 && env_flag_on("XE_B43_TRACE")) {
+                std::vector<uint16_t> v(D); rt->d2h(v.data(),s_x,size_t(D)*2); rt->sync();
+                uint64_t hash=0; for(auto x:v) hash=hash*131+x;
+                std::fprintf(stderr,"[focus] M=%d block=%d hash=%llu\n",M,int(bi),(unsigned long long)hash);
+            }
             next_inputs_ready = false;
 
             // 1b. Pre-Mixer Router (+ down_proj for CPU-Cold!) Hoist (3-tier decode/verify): s_sc_x is ALREADY ready before the GDP/DSA mixer!
@@ -4051,18 +4136,41 @@ struct NemoChonkModel::Impl {
                 void* live_c = gdp_live_c(g);
                 void* live_s = gdp_live_s(g);
                 const int snap_code = do_verify_snap ? (((gdp_cur_slot + 1) % GdpWeights::kStateRingSlots) + 1) : 0;
-                if (M >= 16 && !do_verify_snap) {
+                if (!pair && M >= 16 && !do_verify_snap) {
                     rt->launch(k_gdp_conv_silu_prefill, (uint32_t)((((QKV + 7) / 8) + 127) / 128), (uint32_t)((M + 31) / 32), 1, 128, 1, 1,
                                s_gdp_qkvg, g.qkv_conv_w, live_c, s_gdp_conv, M, QKV, qkvg_stride, (start_pos > 0) ? 1 : 0);
                     rt->launch(k_gdp_conv_commit_ring, (uint32_t)((QKV + 255) / 256), 1, 1, 256, 1, 1,
                                s_gdp_qkvg, live_c, M, QKV, qkvg_stride);
-                } else {
+                } else if (!pair) {
                     rt->launch(k_gdp_conv_silu, (uint32_t)((QKV + 255) / 256), 1, 1, 256, 1, 1,
                                s_gdp_qkvg, g.qkv_conv_w, live_c, g.conv_ring, s_gdp_conv,
                                M, QKV, qkvg_stride, (start_pos > 0) ? 1 : 0, do_verify_snap ? 0 : 1, snap_code);
                 }
 
-                if (use_wy_gdp) {
+                if (pair) {
+                    // One causal recurrence per segment, with disjoint five-entry
+                    // snapshot rings. Prefill writes the live entry directly.
+                    const size_t state_elems = (size_t)Hv * 64 * 128;
+                    const int stride = opt.rollback ? GdpWeights::kStateRingSlots : 1;
+                    for (const auto& seg : *pair) {
+                        const int base = seg.slot * stride;
+                        void* rings = bf16_row(g.conv_ring, base, 3 * QKV);
+                        void* ring = bf16_row(rings, seg.ring, 3 * QKV);
+                        auto* states = static_cast<float*>(g.s_state) + base * state_elems;
+                        void* state = states + seg.ring * state_elems;
+                        void* projected = bf16_row(s_gdp_qkvg, seg.row, qkvg_stride);
+                        void* conv = bf16_row(s_gdp_conv, seg.row, QKV);
+                        const int snap = seg.drafts ? 1 + (seg.ring + 1) % stride : 0;
+                        if (!seg.pos) rt->memset_zero(state, state_elems * sizeof(float));
+                        rt->launch(k_gdp_conv_silu, (uint32_t)((QKV + 255) / 256), 1, 1, 256, 1, 1,
+                                   projected, g.qkv_conv_w, ring, rings, conv,
+                                   seg.size(), QKV, qkvg_stride, seg.pos ? 1 : 0, snap ? 0 : 1, snap);
+                        rt->launch(k_gdp_recur_h3, (uint32_t)(Hv * 8), 1, 1, 32, 1, 1,
+                                   conv, projected, g.a_log, g.dt_bias, state, static_cast<void*>(states),
+                                   bf16_row(s_gdp_o, seg.row, GO), seg.size(), Hv, qkvg_stride, QKV + GO,
+                                   cfg.gdp_has_decay_lower_bound ? 1 : 0, cfg.gdp_decay_lower_bound, snap ? 0 : 1, snap);
+                    }
+                } else if (use_wy_gdp) {
                     const int n_chunks = (M + 15) / 16;
                     rt->launch(k_gdp_wy_prep_c16, (uint32_t)n_chunks, (uint32_t)Hv, 1, 96, 1, 1,
                                s_gdp_conv, s_gdp_qkvg, g.a_log, g.dt_bias,
@@ -4087,6 +4195,24 @@ struct NemoChonkModel::Impl {
                 if (tp_size() > 1 && !fuse_tp2_wide && !overlap_bcs_ar) {
                     tp2_allreduce_bf16(M, D, s_mixer_out);
                 }
+            } else if (pair) {
+                // DSA uses the same in-order phase arena for each invocation. Only
+                // the separate mixer output and per-row top-k must survive reuse.
+                for (const auto& seg : *pair) {
+                    const int r = seg.row;
+                    auto view = b.dsa;
+                    const size_t base = (size_t)seg.slot * (opt.b8_pages ? 65536 : opt.max_seq_len);
+                    view.kv_cache = static_cast<uint8_t*>(view.kv_cache) + base * (cfg.dsa_fp8_kv_cache ? 528 : 1024);
+                    if (view.has_indexer) {
+                        view.idx_k_fp8 = static_cast<uint8_t*>(view.idx_k_fp8) + base * 128;
+                        view.idx_k_sc = static_cast<float*>(view.idx_k_sc) + base;
+                    }
+                    // Position zero logically truncates both caches: store before
+                    // attention/score and read only the freshly written prefix.
+                    run_dsa(view, bf16_row(s_x, r, D), bf16_row(s_mixer_out, r, D), seg.size(),
+                            seg.pos, cfg.dsa_fp8_kv_cache, cfg.dsa_topk, sp.block_idx, true, r);
+                }
+                tp2_allreduce_bf16(M, D, s_mixer_out);
             } else {
                 run_dsa(b.dsa, s_x, s_mixer_out, M, start_pos, cfg.dsa_fp8_kv_cache, cfg.dsa_topk, sp.block_idx, fuse_tp2_wide || overlap_bcs_ar);
             }
@@ -4535,7 +4661,7 @@ struct NemoChonkModel::Impl {
             }
         }
 
-        cur_pos = start_pos + M;
+        if (!pair) cur_pos = start_pos + M; // packed cursors live in pair_positions_
 
         // Intermediate pipeline stage hand-off
         if (be < cfg.num_blocks()) {
@@ -4577,8 +4703,17 @@ struct NemoChonkModel::Impl {
                        s_streams, final_read_logit, final_norm_w, s_x, D, cfg.norm_eps);
         }
 
-        // Save recent target post-norm hidden states for MTP (and keep MTP KV synced during prefill!)
-        if (mtp.loaded) {
+        // Keep target rows outside the shared scratch until the next catch-up.
+        // Rejected suffixes become invisible when the host commits each segment.
+        if (pair && mtp.loaded) {
+            static_assert(1 + kNemoChonkMtpMaxK <= kPackedChunk);
+            for (const auto& seg : *pair) {
+                PairMtpBinding bind(*this, seg.slot);
+                rt->d2d(mtp.recent_h_dev, bf16_row(s_x, seg.row, D), (size_t)seg.size() * D * 2);
+                mtp.recent_h_start = seg.pos;
+                mtp.recent_h_count = seg.size();
+            }
+        } else if (mtp.loaded) {
             const bool is_prefill_chunk = (M > 1) && (start_pos == 0 || mtp.synced_pos == start_pos - 1);
             if (is_prefill_chunk && tokens.size() == (size_t)M) {
                 // Save last row s_x[M-1] into mtp_h_cur_dev before run_mtp_forward reuses s_x
@@ -4645,7 +4780,20 @@ struct NemoChonkModel::Impl {
 
         int out_tok = -1;
         if (out_mode == OutputMode::ArgmaxRows && out_argmax_toks != nullptr) {
-            run_lm_head_and_argmax_rows(s_x, M, *out_argmax_toks, out_argmax_vals);
+            if (pair && std::any_of(pair->begin(), pair->end(), [](const auto& seg){ return seg.input > 1; })) {
+                // Only prompt tails and verification rows need logits. Gather into
+                // dead embedding storage. Both widths can verify eight rows.
+                static_assert(2 * (1 + kNemoChonkMtpMaxK) <= kMaxVerify && 4 * (1 + 1) <= kMaxVerify);
+                int count = 0;
+                for (const auto& seg : *pair) {
+                    rt->d2d(bf16_row(s_emb, count, D), bf16_row(s_x, seg.row + seg.input - 1, D),
+                            (size_t)(1 + seg.drafts) * D * 2);
+                    count += 1 + seg.drafts;
+                }
+                run_lm_head_and_argmax_rows(s_emb, count, *out_argmax_toks, out_argmax_vals);
+            } else {
+                run_lm_head_and_argmax_rows(s_x, M, *out_argmax_toks, out_argmax_vals);
+            }
             out_tok = out_argmax_toks->empty() ? -1 : out_argmax_toks->back();
         } else if (out_mode == OutputMode::TopK && out_topk != nullptr) {
             run_lm_head_and_topk(s_x, M, all_logits, *out_topk);
@@ -5521,6 +5669,22 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     const auto& opt = d.opt;
     const int tp = d.tp_size();
     const int tr = d.tp_rank();
+    if (opt.pair_mode) {
+        if (!valid_packed_width(opt.pair_width) ||
+            tp != 2 || opt.ep_size != 2 || !opt.ep_peer || opt.ep_peer->p2p ||
+            opt.rollback == opt.mtp_disable || d.bb != 0 || d.be != cfg.num_blocks() || opt.max_seq_len <= 0)
+            throw std::invalid_argument("NemoChonk pair: unsupported rank configuration");
+        for (const auto& spec : cfg.blocks) {
+            if (spec.is_gdp) continue;
+            if (!spec.has_indexer && opt.max_seq_len > cfg.dsa_topk)
+                throw std::invalid_argument("NemoChonk pair: sparse DSA sharing requires a preceding full indexer");
+            break;
+        }
+    }
+    const size_t slot_count = opt.pair_mode ? opt.pair_width : 1;
+    if(opt.b8_pages && (!opt.pair_mode || slot_count!=4 || opt.max_seq_len!=131072))
+        throw std::invalid_argument("B8 invalid KV geometry");
+    const size_t cache_rows = (opt.b8_pages ? 65536ULL : (size_t)opt.max_seq_len) * slot_count;
     if (tp > 1) {
         if (tp != 2 || (cfg.gdp_n_v_heads % tp) != 0 || (cfg.n_heads % tp) != 0 ||
             (cfg.hidden_dim % tp) != 0 || (cfg.expert_hidden_dim % tp) != 0 ||
@@ -5664,6 +5828,8 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     const bool is_first = (d.bb == 0);
     const bool is_last = (d.be == cfg.num_blocks());
     const bool load_mtp = is_last && rep.has_mtp && !opt.mtp_disable;
+    if (opt.pair_mode && opt.rollback && !load_mtp)
+        throw std::invalid_argument("NemoChonk B2: model has no MTP block");
 
     // 4. Keep tok_embeddings in shared host RAM across stages (saves 2.75 GiB RAM on Flash 422B --tp 2!)
     if (is_first || load_mtp) {
@@ -5767,11 +5933,11 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
 
             const size_t s_bytes = (size_t)Hv_loc * 64 * 128 * sizeof(float);
             const size_t c_bytes = 3ULL * (size_t)QKV_loc * sizeof(uint16_t);
-            const size_t n_slots = opt.rollback ? (size_t)GdpWeights::kStateRingSlots : 1ULL;
+            const size_t n_slots = (opt.rollback ? GdpWeights::kStateRingSlots : 1) * slot_count;
             g.s_state = rt.alloc_device(n_slots * s_bytes);
             g.conv_ring = rt.alloc_device(n_slots * c_bytes);
-            rt.memset_zero(g.s_state, s_bytes);
-            rt.memset_zero(g.conv_ring, c_bytes);
+            rt.memset_zero(g.s_state, n_slots * s_bytes);
+            rt.memset_zero(g.conv_ring, n_slots * c_bytes);
             d.kv_vram_bytes += n_slots * (s_bytes + c_bytes);
         } else {
             auto& a = b.dsa;
@@ -5792,14 +5958,14 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
                     {mp + "attention.indexer.wk", mp + "attention.indexer.weights_proj"}, false);
                 a.idx_k_ln_w = d.upload_tensor(st, stream, mp + "attention.indexer.k_norm.weight");
                 a.idx_k_ln_b = d.upload_tensor(st, stream, mp + "attention.indexer.k_norm.bias");
-                const size_t ik_b = (size_t)opt.max_seq_len * 128;
-                const size_t is_b = (size_t)opt.max_seq_len * sizeof(float);
+                const size_t ik_b = cache_rows * 128;
+                const size_t is_b = cache_rows * sizeof(float);
                 a.idx_k_fp8 = rt.alloc_device(ik_b);
                 a.idx_k_sc = rt.alloc_device(is_b);
                 d.kv_vram_bytes += ik_b + is_b;
             }
             const size_t kv_row_b = cfg.dsa_fp8_kv_cache ? 528ULL : 1024ULL;
-            const size_t kv_b = (size_t)opt.max_seq_len * kv_row_b;
+            const size_t kv_b = cache_rows * kv_row_b;
             a.kv_cache = rt.alloc_device(kv_b);
             d.kv_vram_bytes += kv_b;
         }
@@ -5901,8 +6067,20 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
                                                       tr * I_sh, I_sh, 0, cfg.dim);
         d.mtp.moe.shared_w2 = d.upload_linear_sharded(st, stream, mp + "shared_experts.w2", true,
                                                       0, cfg.dim, tr * I_sh, I_sh);
-        d.mtp.recent_h_dev = rt.alloc_device((size_t)MtpRuntime::kRecentHCap * (size_t)cfg.dim * 2);
-        d.mtp.mtp_h_cur_dev = rt.alloc_device((size_t)cfg.dim * 2);
+        const size_t h_bytes = (size_t)cfg.dim * 2;
+        const size_t recent_bytes = (opt.pair_mode ? kPackedChunk : MtpRuntime::kRecentHCap) * h_bytes;
+        d.mtp.recent_h_dev = rt.alloc_device(recent_bytes);
+        d.mtp.mtp_h_cur_dev = rt.alloc_device(h_bytes);
+        if (opt.pair_mode) d.kv_vram_bytes += recent_bytes + h_bytes;
+        d.extra_mtp.resize(slot_count - 1);
+        for (auto& m : d.extra_mtp) {
+            m.dsa.idx_k_fp8 = rt.alloc_device(ik_b);
+            m.dsa.idx_k_sc = rt.alloc_device(is_b);
+            m.dsa.kv_cache = rt.alloc_device(kv_b);
+            m.recent_h_dev = rt.alloc_device(recent_bytes);
+            m.mtp_h_cur_dev = rt.alloc_device(h_bytes);
+            d.kv_vram_bytes += ik_b + is_b + kv_b + recent_bytes + h_bytes;
+        }
         ++stage_moe_layers;
     }
 
@@ -5925,6 +6103,7 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     const bool all_resident = (opt.expert_vram_slots <= 0) && (avail_vram >= all_experts_bytes);
 
     if (!all_resident && stage_moe_layers > 0) {
+        if (opt.pair_mode) throw std::runtime_error("NemoChonk pair: insufficient VRAM for fully resident experts");
         const uint64_t tier_reserve = tier_res + opt.vram_reserve_bytes;
         const uint64_t avail_3tier = (rt.total_vram_bytes_ > used_now + tier_reserve)
                                          ? (rt.total_vram_bytes_ - used_now - tier_reserve) : 0ULL;
@@ -6838,8 +7017,132 @@ private:
     bool stop_ = false;
 };
 
+void detail::NcB2Segment::commit(std::vector<int>& history, const std::vector<int>& packed, int accepted) const {
+    history.resize(pos);
+    history.insert(history.end(), packed.begin() + row, packed.begin() + row + input + accepted);
+}
+
+int detail::NcB2Segment::committed_ring(int accepted) const {
+    return drafts ? (ring + 1 + accepted) % GdpWeights::kStateRingSlots : ring;
+}
+
+int detail::NcB2Segment::resolve(const std::vector<int>& packed, const std::vector<int>& predictions,
+                                 int offset, std::vector<int>& output, NcB2Teacher* teacher) const {
+    int accepted = 0;
+    while (accepted < drafts && packed[row + input + accepted] == predictions[offset + accepted])
+        ++accepted;
+    // Veto before selecting the GDP ring, history, expected position and
+    // recent hidden count. Never expose a bonus conditioned on a wrong draft.
+    if (teacher) {
+        teacher->draft = drafts ? packed[row + input] : -1;
+        if (teacher->draft != teacher->token) accepted = 0;
+    }
+    output.assign(predictions.begin() + offset, predictions.begin() + offset + accepted + 1);
+    return accepted;
+}
+
+int detail::NcB2Segment::draft_hidden_row(int start, int count, int synced) const {
+    if (count <= 0 || start != pos - count || synced != pos - 1)
+        throw std::logic_error("NemoChonk B3: missing committed hidden row");
+    return count - 1;
+}
+
+void detail::nc_pair_merge(const std::vector<int> (&ids)[2], const std::vector<float> (&scores)[2],
+                           int vocab, std::vector<int>& predictions) {
+    const size_t prediction_count = predictions.size();
+    for (size_t i = 0; i < prediction_count; ++i) {
+        for (int r = 0; r < 2; ++r) {
+            if (ids[r].size() != prediction_count || scores[r].size() != prediction_count ||
+                !std::isfinite(scores[r][i]) || ids[r][i] < r * (vocab / 2) || ids[r][i] >= (r + 1) * (vocab / 2))
+                throw std::runtime_error("NemoChonk pair: invalid rank argmax");
+        }
+        predictions[i] = scores[1][i] > scores[0][i] ? ids[1][i] : ids[0][i];
+    }
+}
+
+void detail::nc_b3_pack(std::vector<NcB2Segment>& rows, std::vector<int>& packed, const std::vector<int>& drafts) {
+    if (rows.size() < 2 || rows.size() > 4 || packed.size() != rows.size() || drafts.size() != rows.size())
+        throw std::logic_error("NemoChonk B3: incomplete draft batch");
+    packed.resize(2 * rows.size());
+    // Expand backwards to preserve unread input tokens.
+    for (int i = (int)rows.size() - 1; i >= 0; --i) {
+        packed[2*i + 1] = drafts[i];
+        packed[2*i] = packed[i];
+        rows[i].row = 2 * i;
+        rows[i].drafts = 1;
+    }
+}
+
+bool detail::nc_b3_pair(const char* flag, const std::vector<NcB2Segment>& rows) {
+    // B2 has already validated slots and clamped depths to remaining capacity.
+    if (!flag || std::strcmp(flag, "1") != 0 || rows.size() < 2 || rows.size() > 4) return false;
+    bool seen[4] = {};
+    for (const auto& row : rows) {
+        if (row.slot < 0 || row.slot >= 4 || seen[row.slot] || row.depth != 1 || row.input != 1 || row.pos <= 0)
+            return false;
+        seen[row.slot] = true;
+    }
+    return true;
+}
+
+std::vector<detail::NcB2Segment> detail::nc_b2_plan(const NcPairPositions& state,
+        const std::vector<int>& slots, const std::vector<int>& positions,
+        const std::vector<std::vector<int>>& inputs, const std::vector<int>& depths,
+        int vocab, int limit, bool mtp, int width) {
+    if (!valid_packed_width(width) || inputs.empty() || inputs.size() > size_t(width) ||
+        depths.size() != inputs.size())
+        throw std::invalid_argument("NemoChonk B2: invalid packed width, MTP or depth shape");
+    state.advance(std::vector<int>(inputs.size(), 0), slots, positions, vocab, limit, width);
+    std::vector<NcB2Segment> segments;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto& x = inputs[i];
+        const int p = positions[i], k = depths[i];
+        if (x.empty() || x.size() > kPackedChunk || x.size() > (size_t)(limit - p) ||
+            k < 0 || k > (width == 4 ? 1 : kNemoChonkMtpMaxK) || (k && (!mtp || x.size() != 1)) ||
+            std::any_of(x.begin(), x.end(), [=](int id){ return id < 0 || id >= vocab; }))
+            throw std::invalid_argument("NemoChonk B2: invalid tokens, depth or segment length");
+        segments.push_back({slots[i], p, (int)x.size(), p ? std::min(k, limit - p - 1) : 0});
+    }
+    return segments;
+}
+
+void detail::validate_nc_pair_options(const NemoChonkPipelineOptions& opt) {
+    if (!valid_packed_width(opt.pair_width) ||
+        opt.tp != 2 || opt.ep != 1 || opt.pp != 1 || opt.model.mtp_disable == opt.model.rollback ||
+        opt.model.expert_vram_slots != 0 || opt.model.max_seq_len <= 0 ||
+        (!opt.devices.empty() && (opt.devices.size() < 2 || opt.devices[0] == opt.devices[1] ||
+                                  opt.devices[0] < 0 || opt.devices[1] < 0))) {
+        throw std::invalid_argument("NemoChonk pair: requires two distinct devices, TP2 only, resident, rollback iff MTP enabled, width 2 or 4");
+    }
+}
+
+detail::NcPairPositions detail::NcPairPositions::advance(const std::vector<int32_t>& tokens,
+        const std::vector<int>& slots, const std::vector<int>& positions, int vocab, int limit, int width) const {
+    if (!valid_packed_width(width) || tokens.empty() || tokens.size() > size_t(width) ||
+        slots.size() != tokens.size() || positions.size() != tokens.size())
+        throw std::invalid_argument("NemoChonk pair: invalid packed shape");
+    bool seen[4] = {};
+    auto result = *this;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const int s = slots[i], p = positions[i];
+        if (s < 0 || s >= width || seen[s] || p < 0 || p >= limit || (p != 0 && p != expected[s]) ||
+            tokens[i] < 0 || tokens[i] >= vocab)
+            throw std::invalid_argument("NemoChonk pair: invalid token, slot or noncontiguous position");
+        seen[s] = true;
+        result.expected[s] = p + 1;
+    }
+    return result;
+}
+
 NemoChonkPipeline::NemoChonkPipeline(const std::string& model_dir, const NemoChonkPipelineOptions& opt)
     : opt_(opt) {
+    if (!opt_.pair_mode && opt_.pair_width != 2)
+        throw std::invalid_argument("NemoChonk: nondefault width requires pair mode");
+    if (opt_.pair_mode) {
+        detail::validate_nc_pair_options(opt_);
+        if (env_flag_on("XE_NC_GRAPH_REPLAY"))
+            throw std::invalid_argument("NemoChonk pair: graph replay is unsupported");
+    }
     const NemoChonkConfig cfg = NemoChonkConfig::from_file(model_dir + "/params.json");
     std::vector<int> devs = opt_.devices;
     if (devs.empty()) {
@@ -6862,7 +7165,7 @@ NemoChonkPipeline::NemoChonkPipeline(const std::string& model_dir, const NemoCho
             runtimes_[0]->force_spirv_ = true;
             runtimes_[1]->force_spirv_ = true;
         }
-        const bool no_p2p = env_flag_on("XE_TP_NO_P2P");
+        const bool no_p2p = opt_.pair_mode || env_flag_on("XE_TP_NO_P2P");
         ep_peer_.size = 2;
         ep_peer_.p2p = !no_p2p && L0Runtime::can_access_peer(*runtimes_[0], *runtimes_[1]) &&
                        L0Runtime::can_access_peer(*runtimes_[1], *runtimes_[0]);
@@ -6878,6 +7181,8 @@ NemoChonkPipeline::NemoChonkPipeline(const std::string& model_dir, const NemoCho
             mo.tp_size = is_tp ? 2 : 1;
             mo.tp_rank = is_tp ? r : 0;
             mo.ep_peer = &ep_peer_;
+            mo.pair_mode = opt_.pair_mode;
+            mo.pair_width = opt_.pair_width;
             mo.host_tier_disabled = opt_.host_tier_disabled;
             if (opt_.host_budget_bytes > 0) mo.expert_host_bytes = opt_.host_budget_bytes / 2;
             stages_.push_back(std::make_unique<NemoChonkModel>(*runtimes_[(size_t)r], model_dir, mo));
@@ -7031,6 +7336,7 @@ void NemoChonkPipeline::ep_parallel(std::function<void()> rank0_job, std::functi
 
 int NemoChonkPipeline::forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits,
                                bool all_logits, bool skip_logits) {
+    if (opt_.pair_mode) throw std::logic_error("NemoChonk pair: use decode_pair");
     if (tp_mode_) {
         const int nrows = all_logits ? (int)tokens.size() : 1;
         if (logits != nullptr && !skip_logits) {
@@ -7069,7 +7375,178 @@ int NemoChonkPipeline::forward(const std::vector<int32_t>& tokens, int pos, std:
     return tok;
 }
 
+void NemoChonkPipeline::decode_pair(const std::vector<int32_t>& tokens, const std::vector<int>& slots,
+                                    const std::vector<int>& positions, std::vector<int>& next) {
+    std::vector<std::vector<int>> inputs, outputs;
+    for (int token : tokens) inputs.push_back({token});
+    std::vector<int> drafted, accepted;
+    b2_step(slots, positions, inputs, std::vector<int>(tokens.size()), outputs, drafted, accepted);
+    next.resize(outputs.size());
+    for (size_t i = 0; i < outputs.size(); ++i) next[i] = outputs[i].front();
+}
+
+void NemoChonkPipeline::b2_step(const std::vector<int>& slots, const std::vector<int>& positions,
+        const std::vector<std::vector<int>>& inputs, const std::vector<int>& depths,
+        std::vector<std::vector<int>>& outputs, std::vector<int>& drafted, std::vector<int>& accepted) {
+    b2_step_forced(slots, positions, inputs, depths, outputs, drafted, accepted, nullptr);
+}
+
+void NemoChonkPipeline::b2_step_forced(const std::vector<int>& slots, const std::vector<int>& positions,
+        const std::vector<std::vector<int>>& inputs, const std::vector<int>& depths,
+        std::vector<std::vector<int>>& outputs, std::vector<int>& drafted, std::vector<int>& accepted,
+        std::vector<detail::NcB2Teacher>* teacher) {
+    using Impl = NemoChonkModel::Impl;
+    if (!opt_.pair_mode || !tp_mode_ || pair_failed_ || stages_.size() != 2 || ep_peer_.p2p ||
+        !ep_peer_.rank_host[0] || !ep_peer_.rank_host[1] || env_flag_on("XE_NC_GRAPH_REPLAY"))
+        throw std::logic_error("NemoChonk pair: requires a healthy eager TP2 host-relay pair pipeline");
+    const int vocab = config().vocab_size;
+    auto segments = detail::nc_b2_plan(pair_positions_, slots, positions, inputs, depths,
+                                       vocab, max_seq_len(), has_mtp(), opt_.pair_width);
+    // B8 checks only this dispatch. The scheduler owns cross-dispatch reservations,
+    // eviction and invalidation; pair_positions_ cannot detect aliased KV overwrites.
+    if(opt_.model.b8_pages){
+        unsigned occupied=0;
+        for(const auto& seg:segments){
+            const bool wide=seg.pos+seg.input+seg.depth>65536;
+            const unsigned mask=(wide?3u:1u)<<seg.slot;
+            if((wide && (seg.slot&1)) || (occupied&mask)) throw std::logic_error("B8 invalid packed KV range");
+            occupied|=mask;
+        }
+    }
+    const size_t n = segments.size();
+    if (teacher && (!opt_.pair_diagnostic_logits || teacher->size() != n ||
+        std::any_of(depths.begin(), depths.end(), [](int k){ return k != 1; }) ||
+        std::any_of(teacher->begin(), teacher->end(), [=](auto x){ return x.token < 0 || x.token >= vocab; })))
+        throw std::invalid_argument("NemoChonk B3: expected diagnostic depth-one teacher IDs");
+    std::vector<int> packed, proposals(n), matches(n);
+    std::vector<std::vector<int>> result(n);
+    size_t prediction_count = 0;
+    const bool batch = detail::nc_b3_pair(std::getenv("XE_B3_DRAFT_PAIR"), segments);
+    // Fall back only before submission. Never retry partially written KV.
+    pair_failed_ = true;
+    for (size_t i = 0; i < n; ++i) {
+        auto& seg = segments[i];
+        seg.row = (int)packed.size();
+        seg.ring = seg.pos ? pair_ring_[seg.slot] : 0;
+        packed.insert(packed.end(), inputs[i].begin(), inputs[i].end());
+        if (has_mtp()) {
+            Impl::PairMtpBinding bind0(*stages_[0]->impl_, seg.slot);
+            Impl::PairMtpBinding bind1(*stages_[1]->impl_, seg.slot);
+            auto& hist = pair_history_[seg.slot];
+            if (!seg.pos) hist.clear();
+            hist.push_back(inputs[i].front());
+            // Before replacing recent_h, consume every prior committed hidden
+            // row. For speculation the last one feeds the first full MTP step.
+            const int until = seg.pos - (seg.depth ? 1 : 0);
+            auto prepare = [&](int rank) {
+                auto& model = *stages_[rank];
+                auto& m = model.impl_->mtp;
+                if (!seg.pos) model.mtp_begin(0);
+                if (until > m.synced_pos) {
+                    model.mtp_catchup(hist, until);
+                    model.rt_->sync(); // fence reuse of the pinned embedding buffer
+                }
+                if (m.synced_pos != until || (seg.pos && m.recent_h_start + m.recent_h_count != seg.pos))
+                    throw std::logic_error("NemoChonk B2: missing committed MTP prefix");
+            };
+            ep_parallel([&]{ prepare(0); }, [&]{ prepare(1); });
+            if (!batch && seg.depth) seg.drafts = propose_bound(hist, seg.pos, seg.depth, packed);
+        }
+    }
+    if (batch) {
+        // At this point packed contains just the current tokens, in request order.
+        std::vector<int> draft_ids[2], drafts(n);
+        std::vector<float> draft_scores[2];
+        auto draft_rank = [&](int r) {
+            auto& d = *stages_[r]->impl_;
+            L0Runtime::DmaUnwindGuard drain(*d.rt);
+            d.run_mtp_forward(packed, nullptr, 0, false, &segments);
+            for (size_t i = 0; i < n; ++i) {
+                Impl::PairMtpBinding bind(d, segments[i].slot);
+                d.rt->d2d(d.mtp.mtp_h_cur_dev, Impl::bf16_row(d.s_mtp_x, (int)i, d.cfg.dim),
+                          (size_t)d.cfg.dim * 2);
+                d.mtp.synced_pos = segments[i].pos;
+            }
+            // Synchronous readback also fences pinned embedding reuse by verify.
+            d.run_lm_head_and_argmax_rows(d.s_mtp_x, (int)n, draft_ids[r], &draft_scores[r], true);
+        };
+        ep_parallel([&]{ draft_rank(0); }, [&]{ draft_rank(1); });
+        detail::nc_pair_merge(draft_ids, draft_scores, vocab, drafts);
+        detail::nc_b3_pack(segments, packed, drafts);
+        ++b3_draft_pair_calls_;
+        b3_draft_pair_rows_ += n;
+        std::fprintf(stderr, "[B3] draft_pair_success depth=1 rows=%zu calls_total=%llu rows_total=%llu\n",
+                     n, (unsigned long long)b3_draft_pair_calls_, (unsigned long long)b3_draft_pair_rows_);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        proposals[i] = segments[i].drafts;
+        prediction_count += 1 + proposals[i];
+    }
+
+    std::vector<int> ids[2], predictions(prediction_count);
+    std::vector<float> scores[2];
+    saved_verify_rows_.clear();
+    const bool split = env_flag_on("XE_B43_SPLIT") && packed.size()>4 && packed.size()==prediction_count;
+    for (size_t i=0;i<n;) {
+        size_t j=split?detail::nc_verify_end(segments,i):n;
+        auto part=std::vector<detail::NcB2Segment>(segments.begin()+i,segments.begin()+j);
+        int start=part.front().row, end=part.back().row+part.back().size();
+        for(auto& seg:part)seg.row-=start;
+        std::vector<int> local;
+        if(split)local.assign(packed.begin()+start,packed.begin()+end);
+        auto rank = [&](int r) {
+            auto& d=*stages_[r]->impl_;
+            L0Runtime::DmaUnwindGuard drain(*d.rt);
+            ids[r].clear();scores[r].clear();
+            d.forward_stage(split?local:packed,0,nullptr,nullptr,true,false,nullptr,
+                    Impl::OutputMode::ArgmaxRows,&ids[r],&scores[r],nullptr,&part);
+        };
+        ep_parallel([&]{rank(0);},[&]{rank(1);});
+        if(!split) detail::nc_pair_merge(ids,scores,vocab,predictions);
+        else {
+            std::vector<int> result_ids(end-start);
+            detail::nc_pair_merge(ids,scores,vocab,result_ids);
+            std::copy(result_ids.begin(),result_ids.end(),predictions.begin()+start);
+            if(opt_.pair_diagnostic_logits) {
+                const int off=stages_[1]->vocab_shard_offset();
+                for(int t=0;t<end-start;t++) {
+                    auto& row=saved_verify_rows_.emplace_back(vocab);
+                    ep_parallel([&]{stages_[0]->read_last_logits_row(t,row.data());},[&]{stages_[1]->read_last_logits_row(t,row.data()+off);});
+                }
+            }
+        }
+        i=j;
+    }
+    int offset = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const auto& seg = segments[i];
+        matches[i] = seg.resolve(packed, predictions, offset, result[i], teacher ? &(*teacher)[i] : nullptr);
+        offset += 1 + seg.drafts;
+        if (has_mtp()) seg.commit(pair_history_[seg.slot], packed, matches[i]);
+        // GDP snapshots include the committed input. DSA only reads through
+        // the new position; rejected cache rows are overwritten before reuse.
+        pair_ring_[seg.slot] = seg.committed_ring(matches[i]);
+        pair_positions_.expected[seg.slot] = seg.pos + seg.input + matches[i];
+        if (has_mtp()) {
+            for (auto& stage : stages_) {
+                Impl::PairMtpBinding bind(*stage->impl_, seg.slot);
+                // Only the first draft step advanced synced_pos. Later MTP KV
+                // was speculative: catch up from accepted target h next time.
+                stage->impl_->mtp.recent_h_count = seg.input + matches[i];
+            }
+        }
+    }
+    outputs.swap(result);
+    drafted.swap(proposals);
+    accepted.swap(matches);
+    if (env_flag_on("XE_B3_MEM") && (positions.front() % 512 == 0 || positions.front() > 63990))
+        std::fprintf(stderr,"[tracked] pos=%d bytes=%llu,%llu\n",positions.front(), (unsigned long long)stages_[0]->rt_->tracked_bytes(), (unsigned long long)stages_[1]->rt_->tracked_bytes());
+    pair_logit_rows_ = (int)prediction_count;
+    pair_failed_ = false;
+}
+
 void NemoChonkPipeline::forward_argmax_rows(const std::vector<int32_t>& tokens, int pos, std::vector<int>& out_toks) {
+    if (opt_.pair_mode) throw std::logic_error("NemoChonk pair: use decode_pair");
     if (tp_mode_) {
         std::vector<int> t0, t1;
         std::vector<float> v0, v1;
@@ -7118,6 +7595,7 @@ static NemoChonkTopKRow merge_tp2_topk_row(const NemoChonkTopKRow& r0, const Nem
 
 void NemoChonkPipeline::forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
                                      std::vector<NemoChonkTopKRow>& out_rows) {
+    if (opt_.pair_mode) throw std::logic_error("NemoChonk pair: use decode_pair");
     if (tp_mode_) {
         std::vector<NemoChonkTopKRow> r0, r1;
         ep_parallel(
@@ -7150,6 +7628,9 @@ void NemoChonkPipeline::forward_topk(const std::vector<int32_t>& tokens, int pos
 }
 
 void NemoChonkPipeline::read_last_logits_row(int row, std::vector<float>& out_row) {
+    if (opt_.pair_mode && (!opt_.pair_diagnostic_logits || pair_failed_ || row < 0 || row >= pair_logit_rows_))
+        throw std::logic_error("NemoChonk pair: no diagnostic logits for this row");
+    if(opt_.pair_mode && !saved_verify_rows_.empty()){out_row=saved_verify_rows_.at(row);return;}
     const int V = config().vocab_size;
     out_row.resize((size_t)V);
     if (tp_mode_) {
@@ -7166,6 +7647,7 @@ void NemoChonkPipeline::read_last_logits_row(int row, std::vector<float>& out_ro
 
 int NemoChonkPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std::vector<float>* logits,
                                bool capture_mtp, const std::function<bool()>& abort_fn) {
+    if (opt_.pair_mode) throw std::logic_error("NemoChonk pair: use b2_step for prompt tokens");
     reset();
     return prefill_from(prompt, 0, chunk, logits, capture_mtp, abort_fn, false);
 }
@@ -7173,6 +7655,7 @@ int NemoChonkPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, st
 int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk,
                                     std::vector<float>* logits, bool capture_mtp,
                                     const std::function<bool()>& abort_fn, bool skip_output) {
+    if (opt_.pair_mode) throw std::logic_error("NemoChonk pair: use decode_pair for prompt tokens");
     const int total = (int)prompt.size();
     if (start_pos >= total) return -1;
     if (capture_mtp && start_pos == 0) {
@@ -7346,6 +7829,7 @@ int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int star
 }
 
 NemoChonkPipeline::PrefixSnap NemoChonkPipeline::capture_prefix_snapshot() {
+    if (opt_.pair_mode) throw std::logic_error("NemoChonk pair: no snapshots");
     PrefixSnap ps;
     ps.has_mtp = has_mtp();
     ps.stages.reserve(stages_.size());
@@ -7354,6 +7838,7 @@ NemoChonkPipeline::PrefixSnap NemoChonkPipeline::capture_prefix_snapshot() {
 }
 
 void NemoChonkPipeline::restore_prefix_snapshot(const PrefixSnap& snap) {
+    if (opt_.pair_mode) throw std::logic_error("NemoChonk pair: no snapshots");
     if (snap.stages.size() != stages_.size()) {
         throw std::runtime_error("NemoChonk: prefix snapshot stage count mismatch");
     }
@@ -7363,6 +7848,7 @@ void NemoChonkPipeline::restore_prefix_snapshot(const PrefixSnap& snap) {
 }
 
 void NemoChonkPipeline::rollback(int keep_pos) {
+    if (opt_.pair_mode) throw std::logic_error("NemoChonk pair: no rollback");
     if (ep_mode_ || tp_mode_) {
         ep_parallel([&] { stages_[0]->rollback(keep_pos); }, [&] { stages_[1]->rollback(keep_pos); });
     } else {
@@ -7371,6 +7857,13 @@ void NemoChonkPipeline::rollback(int keep_pos) {
 }
 
 void NemoChonkPipeline::reset() {
+    if (opt_.pair_mode) {
+        pair_logit_rows_ = 0;
+        pair_positions_ = {}; // force a position-zero reset on each slot's next use
+        for (auto& hist : pair_history_) hist.clear();
+        for (auto& ring : pair_ring_) ring = 0;
+        return;
+    }
     if (ep_mode_ || tp_mode_) {
         ep_parallel([&] { stages_[0]->reset(); }, [&] { stages_[1]->reset(); });
     } else {
@@ -7383,6 +7876,11 @@ int NemoChonkPipeline::max_seq_len() const { return stages_.front()->max_seq_len
 bool NemoChonkPipeline::has_mtp() const { return (ep_mode_ || tp_mode_) ? stages_[0]->has_mtp() : stages_.back()->has_mtp(); }
 
 int NemoChonkPipeline::mtp_propose(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts) {
+    if (opt_.pair_mode) throw std::logic_error("NemoChonk pair: use b2_step for MTP");
+    return propose_bound(hist, pos, k, out_drafts);
+}
+
+int NemoChonkPipeline::propose_bound(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts) {
     if (!has_mtp() || k <= 0 || pos <= 0) return 0;
     if (ep_mode_ || tp_mode_) {
         const int k_clamped = std::min(k, std::min(kNemoChonkMtpMaxK, max_seq_len() - pos - 1));
@@ -7418,6 +7916,7 @@ int NemoChonkPipeline::mtp_propose_sampled(const std::vector<int32_t>& hist, int
                                            std::vector<int32_t>& out_drafts,
                                            std::vector<std::vector<int>>& out_q_ids,
                                            std::vector<std::vector<float>>& out_q_probs) {
+    if (opt_.pair_mode) throw std::logic_error("NemoChonk pair: sampled MTP is unsupported");
     if (!has_mtp() || k <= 0 || pos <= 0) return 0;
     if (ep_mode_ || tp_mode_) {
         const int k_clamped = std::min(k, std::min(kNemoChonkMtpMaxK, max_seq_len() - pos - 1));
@@ -7457,6 +7956,7 @@ int NemoChonkPipeline::mtp_propose_sampled_topk(const std::vector<int32_t>& hist
                                                 std::vector<int32_t>& out_drafts,
                                                 std::vector<std::vector<int>>& out_q_ids,
                                                 std::vector<std::vector<float>>& out_q_probs) {
+    if (opt_.pair_mode) throw std::logic_error("NemoChonk pair: sampled MTP is unsupported");
     if (!has_mtp() || k <= 0 || pos <= 0) return 0;
     if (ep_mode_ || tp_mode_) {
         const int k_clamped = std::min(k, std::min(kNemoChonkMtpMaxK, max_seq_len() - pos - 1));

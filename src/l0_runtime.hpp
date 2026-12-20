@@ -191,6 +191,7 @@ private:
     }
 
 public:
+    uint64_t tracked_bytes() const { return alloc_device_bytes_.load(); }
     bool vmem_ready() const {
         std::lock_guard<std::mutex> lk(vmem_mu_);
         return vmem_ready_;

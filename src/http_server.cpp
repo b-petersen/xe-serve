@@ -2920,6 +2920,9 @@ int run_openai_http_server(
                 }
                 const bool stream = prep.stream;
 
+                if (auto it=req.headers.find("x-xe-session"); it!=req.headers.end() && it->second.size()==64 &&
+                    it->second.find_first_not_of("0123456789abcdef")==std::string::npos && !req.headers.contains("origin"))
+                    prep.greq.b8_session=it->second;
                 std::string req_id = make_request_id(is_chat ? "chatcmpl" : "cmpl");
                 long long created = (long long)std::time(nullptr);
 

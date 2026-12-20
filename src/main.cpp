@@ -4,6 +4,9 @@
 #include "addons.hpp"
 #include "agent_launcher.hpp"
 #include "dense_batch_scheduler.hpp"
+#include "nemo_pair_scheduler.hpp"
+#include "nemo_b2_scheduler.hpp"
+#include "nemo_b7_limits.hpp"
 #include "drafter.hpp"
 #include "eos_ids.hpp"
 #include "gemma4_dflash.hpp"
@@ -9856,7 +9859,39 @@ static int run_main(int argc, char** original_argv) {
     if (glm5_type && (tp_size > 1 || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
         throw std::runtime_error("glm5_next supports --pp N|auto, batch 1, no --tp / --pp-split / --moe-cache-slots / --dflash / --loop");
     }
-    if (nemochonk_type && (tp_size > 2 || (tp_size > 1 && (ep_size > 1 || (pp_set && pp_size > 1))) || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
+    int adaptive_limit = 0;
+    if (const char* v = std::getenv("XE_NEMO_ADAPTIVE_MAX_ACTIVE")) {
+        if (*v < '0' || *v > '4' || v[1]) throw std::invalid_argument("XE_NEMO_ADAPTIVE_MAX_ACTIVE must be one digit 0..4");
+        adaptive_limit = *v - '0';
+        if (adaptive_limit && (!nemochonk_type || max_concurrent != 4 || !mtp_k_set || mtp_k != 1))
+            throw std::invalid_argument("adaptive Nemo requires NemoChonk --max-concurrent 4 --mtp-k 1");
+    }
+    const bool nc_four = nemochonk_type && max_concurrent == 4 && (adaptive_limit || xe2::env_flag_on("XE_B3_FOUR"));
+    const bool nc_pair = nemochonk_type && (max_concurrent == 2 || nc_four) && (adaptive_limit || xe2::env_flag_on("XE_NEMO_PAIR"));
+    const bool nc_b2 = nc_pair && (adaptive_limit || xe2::env_flag_on("XE_NEMO_B2"));
+    if (nc_four && nc_b2 && mtp_k == 1) {
+        if (xe2::env_flag_on("XE_B43_SPLIT") || xe2::env_flag_on("XE_NC_GRAPH_REPLAY"))
+            throw std::invalid_argument("four-slot MTP requires unsplit, eager verification");
+        for (const char* key : {"XE_B43_LINEAR", "XE_B43_MOE", "XE_B3_DRAFT_PAIR"}) {
+            if ((std::getenv(key) && std::string(std::getenv(key)) != "1") || setenv(key,"1",1))
+                throw std::invalid_argument(std::string("four-slot MTP requires ")+key+"=1");
+        }
+    }
+    const int b3_chunk = prefill_chunk ? prefill_chunk : 64;
+    const char* b7_profile = std::getenv("XE_NEMO_B7_PROFILE");
+    const bool b8=xe2::env_flag_on("XE_NEMO_B8");
+    if(b8 && (b7_profile || !nc_b2 || !nc_four || max_seq!=131072 || b3_chunk!=128 ||
+              (mtp_k==1 && adaptive_limit!=2) || (mtp_k!=0 && mtp_k!=1)))
+        throw std::invalid_argument("B8 requires four B2 slots, max-seq 131072, chunk 128, depth 0 or adaptive depth 1 threshold 2");
+    if (b7_profile && !b7::allowed(b7_profile,max_concurrent,max_seq,nc_b2,mtp_k,b3_chunk,enable_thinking))
+        throw std::invalid_argument("B7 requires a matching 4x32k, 4x64k or 2x128k B2 profile, chunk 128, depth 0..1, no thinking");
+    const int b3_limit = (b7_profile || b8) ? max_seq : (nc_b2 && xe2::env_flag_on("XE_B3_LONG") ? 65536 : 8192);
+    if (nc_pair && (!serve_mode || host != "127.0.0.1" || tp_size != 2 || ep_size != 1 || pp_auto || pp_size != 1 ||
+                    !mtp_k_set || mtp_k < 0 || mtp_k > (nc_b2 ? 3 : 0) || !force_greedy || (enable_thinking && !(nc_b2 && xe2::env_flag_on("XE_B3_THINK"))) || prefix_cache_enabled ||
+                    (nc_four && (!nc_b2 || mtp_k > 1 || (mtp_k && !adaptive_limit && !xe2::env_flag_on("XE_B4_SPEC")) || (!b8 && !b7_profile && max_seq > 8192) || b3_chunk > 128 || enable_thinking)) ||
+                    max_seq < 32 || max_seq > b3_limit || (nc_b2 && (b3_chunk < 1 || b3_chunk > 512)) || expert_vram_slots > 0 || !xe2::env_flag_on("XE_TP_NO_P2P")))
+        throw std::runtime_error("Experimental Nemo pair: loopback serve, TP2 host relay, --mtp-k 0 (B2: 0..3) --greedy --no-think --no-prefix-cache --max-seq 32..8192 (B3 long opt-in: 65536); B2 chunk 1..512; four slots require depth 0..1, no thinking, chunk <=128, context <=8192");
+    if (nemochonk_type && (tp_size > 2 || (tp_size > 1 && (ep_size > 1 || (pp_set && pp_size > 1))) || moe_cache.enabled || (max_concurrent > 1 && !nc_pair) || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
         throw std::runtime_error("nemochonk supports --tp 2, --pp N|auto, or --ep 2 (exclusive), batch 1, no --pp-split / --moe-cache-slots / --dflash / --loop");
     }
     if (muse_glimmer_type && (tp_size > 2 || (tp_size > 1 && (pp_set && pp_size > 1)) || ep_size > 1 || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || mtp_k > 0 || !pp_split_arg.empty())) {
@@ -10087,7 +10122,7 @@ static int run_main(int argc, char** original_argv) {
             throw std::runtime_error("Dense batching supports live Llama/Qwen3 prefixes only; no host budget");
         }
     }
-    if (max_concurrent > 1 && !qwen4_full_type && !dense_batch) {
+    if (max_concurrent > 1 && !qwen4_full_type && !dense_batch && !nc_pair) {
         throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe, serve-mode llama/qwen3, and serve-mode inkling2_loop only (got model_type=" +
                                  model_type + "); it would be silently ignored");
     }
@@ -11173,6 +11208,9 @@ static int run_main(int argc, char** original_argv) {
         const int nc_mtp_k = nc_no_mtp ? 0 : (mtp_k_set ? mtp_k : (nc_cfg.has_mtp ? std::min(nc_cfg.mtp_depth, xe2::kNemoChonkMtpMaxK) : 0));
         po.model.rollback = (nc_mtp_k > 0);
         po.model.mtp_disable = nc_no_mtp;
+        po.pair_mode = nc_pair;
+        po.model.b8_pages=b8;
+        po.pair_width = nc_four ? 4 : 2;
         xe2::NemoChonkPipeline pipe(model_dir, po);
         const int eff_mtp_k = pipe.has_mtp() ? nc_mtp_k : 0;
         std::printf("[nemochonk] %s | mtp_k=%d\n", pipe.describe().c_str(), eff_mtp_k);
@@ -11202,6 +11240,78 @@ static int run_main(int argc, char** original_argv) {
             hc.idle_exit_seconds = idle_exit_seconds;
             hc.version = XE_SERVE_VERSION;
             hc.drafter = eff_mtp_k > 0 ? "mtp" : "none";
+            // Explicit laboratory-only trace; never enabled by default.
+            const bool trace_b2 = host == "127.0.0.1" && xe2::env_flag_on("XE_B2_SYNTHETIC_TRACE");
+            auto traced = [&](TokenCallback cb, std::vector<int>& ids) -> TokenCallback {
+                if (!trace_b2) return cb;
+                return [cb=std::move(cb), &ids](int32_t t, const xe2::TokenLogprobInfo* info) {
+                    ids.push_back(t); return cb(t, info);
+                };
+            };
+            auto dump_trace = [&](const GenerateRequest& req, const std::vector<int>& ids) {
+                if (!trace_b2) return;
+                std::string line = "[synthetic] input=";
+                for (int t : req.prompt_ids) line += std::to_string(t) + ",";
+                line += " output=";
+                for (int t : ids) line += std::to_string(t) + ",";
+                std::fprintf(stderr, "%s\n", line.c_str());
+            };
+            if (nc_b2) {
+                if (eff_mtp_k != mtp_k) throw std::runtime_error("B2: requested MTP unavailable");
+                if(b8){
+                    if(pipe.max_seq_len()!=131072)throw std::runtime_error("B8 window mismatch");
+                    std::fprintf(stderr,"[B8] 4x65536 pooled, per request max 131072\n");
+                }
+                if (b7_profile) {
+                    if (pipe.max_seq_len()!=max_seq) throw std::runtime_error("B7 effective slot window mismatch");
+                    std::fprintf(stderr,"[B7] profile=%s slots=%d window=%d total=%d\n",b7_profile,max_concurrent,max_seq,max_seq*max_concurrent);
+                }
+                hc.max_concurrent = max_concurrent;
+                hc.prefix_cache = b8;
+                hc.thinking_budget_enforced = true;
+                hc.default_thinking_budget_message = thinking_budget_message;
+                xe2::NemoB2Scheduler scheduler(nc_cfg.vocab_size, pipe.max_seq_len(), eos_ids, eff_mtp_k, b3_chunk,
+                    [&pipe](const auto& ids, const auto& pos, const auto& in, const auto& depth, auto& out, auto& drafts, auto& accepted) {
+                        pipe.b2_step(ids, pos, in, depth, out, drafts, accepted);
+                    },max_concurrent,adaptive_limit,b8);
+                std::fprintf(stderr,"[b2] chunk=%d depth=%d\n",b3_chunk,eff_mtp_k);
+                return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                    std::vector<int> tokens;
+                    auto result = scheduler.submit(req, traced(std::move(cb), tokens));
+                    dump_trace(req, tokens);
+                    auto s = scheduler.metrics();
+                    std::fprintf(stderr,"[lifecycle] cancelled=%llu failures=%llu rejected=%llu\n",(unsigned long long)s.cancelled,(unsigned long long)s.failures,(unsigned long long)s.rejected);
+                    if (adaptive_limit) std::fprintf(stderr,"[adaptive] limit=%d on=%llu off=%llu switches=%llu w1=%llu w2=%llu w3=%llu w4=%llu\n",adaptive_limit,
+                        (unsigned long long)s.policy_on,(unsigned long long)s.policy_off,(unsigned long long)s.policy_switches,
+                        (unsigned long long)s.policy_by_active[1],(unsigned long long)s.policy_by_active[2],
+                        (unsigned long long)s.policy_by_active[3],(unsigned long long)s.policy_by_active[4]);
+                    if (nc_four) std::fprintf(stderr,"[four] decode_quads=%llu spec_quads=%llu\n",(unsigned long long)s.decode_quads,(unsigned long long)s.spec_quads);
+                    std::fprintf(stderr,"[b2] steps=%llu decode_pairs=%llu prefill_pairs=%llu mixed_pairs=%llu spec_pairs=%llu unequal_pairs=%llu drafted=%llu accepted=%llu\n",
+                        (unsigned long long)s.dispatches,(unsigned long long)s.decode_pairs,(unsigned long long)s.prefill_pairs,
+                        (unsigned long long)s.mixed_pairs,(unsigned long long)s.spec_pairs,(unsigned long long)s.unequal_pairs,
+                        (unsigned long long)s.drafted,(unsigned long long)s.accepted);
+                    return result;
+                });
+            }
+            if (nc_pair) {
+                hc.max_concurrent = 2;
+                hc.prefix_cache = false;
+                hc.thinking_budget_enforced = false;
+                hc.drafter = "none";
+                xe2::NemoPairScheduler scheduler(nc_cfg.vocab_size, pipe.max_seq_len(), eos_ids,
+                    [&pipe](const auto& tokens, const auto& slots, const auto& positions, auto& next) {
+                        pipe.decode_pair(tokens, slots, positions, next);
+                    });
+                std::fprintf(stderr, "[nemo-pair] experimental greedy TP2; 2 independent slots\n");
+                return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                    auto result = scheduler.submit(req, std::move(cb));
+                    auto s = scheduler.metrics();
+                    std::fprintf(stderr, "[nemo-pair] steps=%llu decode_pairs=%llu prefill_pairs=%llu mixed_pairs=%llu\n",
+                        (unsigned long long)s.dispatches, (unsigned long long)s.decode_pairs,
+                        (unsigned long long)s.prefill_pairs, (unsigned long long)s.mixed_pairs);
+                    return result;
+                });
+            }
             const uint64_t nc_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (512ULL << 20);
             NcLineageCache nc_pc(prefix_cache_enabled, nc_pc_budget);
             hc.prefix_cache = nc_pc.enabled();
@@ -11216,10 +11326,12 @@ static int run_main(int argc, char** original_argv) {
                             : "--no-prefix-cache");
             return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
-                SessionIO io = make_server_io(req, std::move(cb), st);
+                std::vector<int> tokens;
+                SessionIO io = make_server_io(req, traced(std::move(cb), tokens), st);
                 run_nemochonk_session(pipe, req.prompt_ids, req.max_tokens, eff_mtp_k, prefill_chunk,
                                       req.stop_on_eos, eos_ids, req.sampling, "", io,
                                       nc_pc.enabled() ? &nc_pc : nullptr, req.system_prefix_tokens, nc_think_open);
+                dump_trace(req, tokens);
                 return st;
             });
         }
