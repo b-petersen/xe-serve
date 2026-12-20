@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
+name: Build & Upload Prebuilt Linux Release Bundle
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach the Linux x86_64 prebuilt bundle to (e.g. v0.17.1)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  prebuilt-linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Resolve release tag
+        id: rel
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.tag }}"
+          if [ -z "${tag}" ] && [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+            tag="${{ github.event.release.tag_name }}"
+          fi
+          if [ -z "${tag}" ]; then
+            echo "Error: could not resolve release tag" >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.rel.outputs.tag }}
+
+      - name: Install build toolchain & Level-Zero headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++ cmake ninja-build lld libze-dev curl tar gzip
+
+      - name: Resolve kernel pack metadata from install.sh
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="$(sed -n 's/^XE_SERVE_VERSION="\([^"]*\)"/\1/p' install.sh | head -n 1)"
+          pack_ver="$(sed -n 's/^KERNEL_PACK_VERSION="\([^"]*\)"/\1/p' install.sh | head -n 1)"
+          if [ -z "${pack_ver}" ]; then
+            pack_ver="${ver}"
+          fi
+          sha="$(sed -n 's/^KERNELS_SHA256="\([^"]*\)"/\1/p' install.sh | head -n 1)"
+          if [ -z "${sha}" ]; then
+            echo "Error: KERNELS_SHA256 is empty in install.sh" >&2
+            exit 1
+          fi
+          echo "pack_ver=${pack_ver}" >> "$GITHUB_OUTPUT"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Download & SHA-256 verify kernel pack
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          pack_ver="${{ steps.pack.outputs.pack_ver }}"
+          expected_sha="${{ steps.pack.outputs.sha }}"
+          tarball="xe-serve-kernels-${pack_ver}.tar.gz"
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${pack_ver}/${tarball}"
+          tmp="$(mktemp)"
+          trap 'rm -f "$tmp"' EXIT
+          curl -fsSL "$url" -o "$tmp"
+          got_sha="$(sha256sum "$tmp" | awk '{print $1}')"
+          if [ "$got_sha" != "$expected_sha" ]; then
+            echo "Error: kernel pack SHA-256 mismatch (got ${got_sha}, expected ${expected_sha})" >&2
+            exit 1
+          fi
+          tar -xzf "$tmp" -C kernels/
+
+      - name: Build portable Linux x86_64 Release binary
+        run: |
+          cmake -G Ninja -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-march=x86-64-v2"
+          cmake --build build --parallel "$(nproc)" --target xe-serve
+          ./build/xe-serve --version
+
+      - name: Package deterministic prebuilt bundle + SHA-256
+        run: |
+          bash tools/package_release_bundle.sh \
+            --version "${{ steps.rel.outputs.tag }}" \
+            --binary build/xe-serve \
+            --kernels-dir kernels \
+            --out-dir dist
+          ls -lh dist/
+
+      - name: Upload prebuilt bundle and checksum to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.rel.outputs.tag }}"
+          gh release upload "${tag}" \
+            "dist/xe-serve-${tag}-linux-x86_64.tar.gz" \
+            "dist/xe-serve-${tag}-linux-x86_64.tar.gz.sha256" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber

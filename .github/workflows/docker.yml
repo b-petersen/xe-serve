@@ -63,6 +63,8 @@ jobs:
             type=raw,value=${{ steps.meta_vars.outputs.version }}
             type=semver,pattern={{major}}.{{minor}},value=${{ steps.meta_vars.outputs.version }},enable=${{ (github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && !contains(steps.meta_vars.outputs.version, '-')) }}
             type=raw,value=latest,enable=${{ (github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && !contains(steps.meta_vars.outputs.version, '-')) }}
+            type=raw,value=stable,enable=${{ (github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && !contains(steps.meta_vars.outputs.version, '-')) }}
+            type=raw,value=edge,enable=${{ (github.event_name == 'release' && github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && contains(steps.meta_vars.outputs.version, '-')) }}
 
       - name: Build and push image
         uses: docker/build-push-action@v6
